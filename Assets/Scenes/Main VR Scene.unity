@@ -4757,10 +4757,14 @@ MonoBehaviour:
   tracker: {fileID: 2058158934}
   saveKey: 32
   discardKey: 20
+  startKey: 17
   reloadSceneAfterSave: 1
   sampleRate: 0
   folderName: SessionData
   showOnScreenInfo: 1
+  startCountdownColor: {r: 1, g: 1, b: 1, a: 1}
+  startCountdownFontSize: 3
+  startCountdownSeconds: 5
 --- !u!114 &2058158936
 MonoBehaviour:
   m_ObjectHideFlags: 0

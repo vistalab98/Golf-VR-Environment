@@ -5,9 +5,12 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using JetBrains.Annotations;
+using TMPro;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.SceneManagement;
+using UnityEngine.UI;
 
 [DefaultExecutionOrder(100)]
 public class SessionRecorder : MonoBehaviour
@@ -19,6 +22,7 @@ public class SessionRecorder : MonoBehaviour
     [Header("Controls")]
     public Key saveKey = Key.R;
     public Key discardKey = Key.F;
+    public Key startKey = Key.C;
     [Tooltip("Reload the scene after saving, so the club and ball go back to their starting spots.")]
     public bool reloadSceneAfterSave = true;
 
@@ -56,10 +60,22 @@ public class SessionRecorder : MonoBehaviour
     bool busy = true;
     bool started;
     bool attemptOpen;
+    bool ballInHole;
+    float ballInHoleTime = -1f;
 
     public static event Action<string> SessionStarted;
     public static event Action<string> SessionSaved;
     public static event Action SessionDiscarded;
+
+    public Color startCountdownColor = Color.white;
+
+    public float startCountdownFontSize = 1f;
+    
+    public float startCountdownSeconds = 5f;
+
+    TextMeshPro startCountdown;
+
+    bool countingDown;
 
     public static int DiscardsSinceLastSave => discardsSinceLastSave;
     public static int TotalDiscards => PlayerPrefs.GetInt(TotalDiscardsKey, 0);
@@ -96,14 +112,25 @@ public class SessionRecorder : MonoBehaviour
             playBaseName = "play_" + DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
 
         yield return PlayerSpawnPoint.WaitUntilReady();
-        StartNewSession(PlayerSpawnPoint.ReadyTime);
         started = true;
     }
 
     void Update()
     {
         var keyboard = Keyboard.current;
-        if (keyboard == null || busy) return;
+        if (keyboard == null) return;
+
+        if(started && !attemptOpen && !countingDown && keyboard[startKey].wasPressedThisFrame)
+            StartCoroutine(StartSession());
+
+        // Not recording (waiting for C or counting down): F just resets the course, nothing is logged
+        if (!attemptOpen && keyboard[discardKey].wasPressedThisFrame)
+        {
+            ReloadScene();
+            return;
+        }
+
+        if (busy) return;
 
         if (keyboard[saveKey].wasPressedThisFrame)
             SaveSession();
@@ -177,14 +204,26 @@ public class SessionRecorder : MonoBehaviour
 
         if (reloadSceneAfterSave)
             ReloadScene();
-        else
-            StartNewSession(Time.time);
+    }
+
+    public void MarkBallInHole()
+    {
+        if (!attemptOpen || ballInHole) return;
+        ballInHole = true;
+        ballInHoleTime = Time.time - startTime;
+        Debug.Log($"SessionRecorder: ball in the hole at {ballInHoleTime:F2} s (attempt {attemptsThisPlay}).", this);
     }
 
     // ---------- F: discard ----------
 
     public void DiscardSession()
     {
+        if (!attemptOpen)
+        {
+            ReloadScene();
+            return;
+        }
+
         busy = true;
 
         var check = CheckSession(Time.time - startTime);
@@ -207,6 +246,49 @@ public class SessionRecorder : MonoBehaviour
         SessionDiscarded?.Invoke();
 
         ReloadScene();
+    }
+
+    // ------------ C: Start of Session --------------
+
+    IEnumerator StartSession()
+    {
+        countingDown = true;
+
+        if (startCountdown == null)
+        {
+            var go = new GameObject("StartCountdown");
+            startCountdown = go.AddComponent<TextMeshPro>();
+            startCountdown.alignment = TextAlignmentOptions.Center;
+            startCountdown.color = startCountdownColor;
+            startCountdown.fontSize = startCountdownFontSize;
+        }
+        startCountdown.gameObject.SetActive(true);
+
+        float remaining = startCountdownSeconds;
+
+        if (Camera.main == null)
+            {
+                Debug.LogWarning("SessionRecorder: no camera tagged MainCamera.", this);
+                yield return new WaitForSeconds(startCountdownSeconds);
+                countingDown = false;
+                StartNewSession(Time.time);
+                yield break;
+            }
+        while (remaining > 0f)
+        {
+            Transform head = Camera.main.transform;
+            Vector3 forward = Vector3.ProjectOnPlane(head.forward, Vector3.up).normalized;
+            startCountdown.transform.position = head.position + forward * 1.5f;
+            startCountdown.transform.rotation = Quaternion.LookRotation(startCountdown.transform.position - head.position);
+
+            startCountdown.text = Mathf.CeilToInt(remaining).ToString();
+            remaining -= Time.deltaTime;
+            yield return null;
+        }
+
+        startCountdown.gameObject.SetActive(false);
+        countingDown = false;
+        StartNewSession(Time.time);
     }
 
     // ---------- stopping Play mid-attempt ----------
@@ -243,12 +325,20 @@ public class SessionRecorder : MonoBehaviour
         attemptOpen = false;
         string session = sessionNumber > 0 ? sessionNumber.ToString() : "";
 
-        // Combined frame-by-frame data
+        string hole = ballInHole ? "yes" : "no";
+        string holeTime = ballInHole ? F(ballInHoleTime) : "";
+
+        // Main file: the hole result goes on every row of this attempt
         var lines = new List<string>(rows.Count);
-        string prefix = $"{attemptsThisPlay},{result},{session},";
+        string prefix = $"{attemptsThisPlay},{result},{session},{hole},{holeTime},";
         foreach (var row in rows)
             lines.Add(prefix + row);
         Queue(CombinedCsvPath(), BuildHeader(), lines);
+
+        // Second file: one line per attempt
+        string resultsLine = string.Join(",",
+            attemptsThisPlay, result, session, hole, holeTime, F(Time.time - startTime));
+        Queue(ResultsCsvPath(), ResultsHeader, new List<string> { resultsLine });
 
         return FlushPending();
     }
@@ -365,6 +455,9 @@ public class SessionRecorder : MonoBehaviour
 
     void StartNewSession(float timeZero)
     {
+        ballInHole = false;
+        ballInHoleTime = -1f;
+
         rows.Clear();
         rowTimes.Clear();
         startTime = timeZero;
@@ -383,7 +476,6 @@ public class SessionRecorder : MonoBehaviour
         {
             Debug.LogError("SessionRecorder: this scene isn't in the build's scene list, so it can't be reloaded. " +
                            "Add it under File > Build Profiles > Scene List. Starting a new attempt without reloading.");
-            StartNewSession(Time.time);
             return;
         }
         SceneManager.LoadScene(index);
@@ -399,10 +491,12 @@ public class SessionRecorder : MonoBehaviour
     }
 
     string CombinedCsvPath() => Path.Combine(GetFolder(), playBaseName + ".csv");
+    const string ResultsHeader = "attempt,result,session,ball_in_hole,hole_time_s,duration_s";
+    string ResultsCsvPath() => Path.Combine(GetFolder(), playBaseName + "_results.csv");
 
     static string BuildHeader()
     {
-        var columns = new List<string> { "attempt", "result", "session", "video_time_s", "time_s" };
+        var columns = new List<string> { "attempt", "result", "session","ball_in_hole", "hole_time_s", "video_time_s", "time_s" };
         foreach (var part in new[] { "head", "left", "right" })
         {
             columns.AddRange(new[]
@@ -466,12 +560,16 @@ public class SessionRecorder : MonoBehaviour
             ? $"Video: {TimeSpan.FromSeconds(videoNow):mm\\:ss}  ({SessionVideoRecorder.CurrentVideoFile})"
             : "Video: not recording";
 
+        string status = attemptOpen
+            ? $"Attempt {attemptsThisPlay}: {(Time.time - startTime):F1} s  ({rows.Count} samples)"
+            : countingDown ? "Countdown running..." : $"Press {startKey} to start recording";
+
         string text =
-            $"Attempt {attemptsThisPlay}: {(Time.time - startTime):F1} s  ({rows.Count} samples)\n" +
+            status + "\n" +
             $"Discards since last save: {discardsSinceLastSave}\n" +
             $"This Play session: {savesThisPlay} saved, {discardsThisPlay} discarded\n" +
             video + "\n" +
-            $"{saveKey} = save    {discardKey} = discard & reset";
+            $"{startKey} = start    {saveKey} = save    {discardKey} = discard & reset";
 
         GUI.Box(new Rect(10, 10, 360, 112), GUIContent.none);
         GUI.Label(new Rect(18, 14, 350, 106), text);

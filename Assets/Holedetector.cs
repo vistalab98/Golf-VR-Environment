@@ -176,6 +176,10 @@ public class HoleDetector : MonoBehaviour
 
     void BallInHole()
     {
+        var recorder = FindAnyObjectByType<SessionRecorder>();
+        if (recorder != null)
+            recorder.MarkBallInHole();
+
         Debug.Log("HoleDetector: ball is in the hole!", this);
 
         if (sound != null)
